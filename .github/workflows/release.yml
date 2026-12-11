@@ -1,0 +1,125 @@
+# Builds the extension package for every platform and, on a tag push,
+# publishes a GitHub release with the packages attached (GitHub adds the
+# source code archives to every release automatically).
+#
+#   git tag 0.1 && git push origin 0.1
+#
+# "Run workflow" (manual) builds the packages as downloadable artifacts only.
+
+name: Build and release
+
+on:
+  push:
+    tags: ["*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            os: windows-latest
+            cmake_args: -A x64
+            test: true
+          - platform: windows-arm64          # cross-compiled
+            os: windows-latest
+            cmake_args: -A ARM64
+            test: false
+          - platform: macos-arm64
+            os: macos-latest
+            cmake_args: -DCMAKE_OSX_ARCHITECTURES=arm64
+            test: true
+          - platform: macos-x64              # cross-compiled on Apple Silicon
+            os: macos-latest
+            cmake_args: -DCMAKE_OSX_ARCHITECTURES=x86_64
+            test: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Configure
+        shell: bash
+        run: |
+          python -m pip install --quiet numpy
+          cmake -S . -B build ${{ matrix.cmake_args }} -DCMAKE_BUILD_TYPE=Release \
+                -DBUILD_TESTING=${{ matrix.test && 'ON' || 'OFF' }} \
+                -DPython3_EXECUTABLE="$(python -c 'import sys; print(sys.executable)')"
+
+      - name: Build and package
+        run: cmake --build build --config Release --parallel
+
+      - name: Test (native vs Python, bit for bit)
+        if: matrix.test
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rematching-${{ matrix.platform }}
+          path: build/rematching_remesh-*.zip
+          if-no-files-found: error
+
+  build-linux:
+    name: linux-x64
+    runs-on: ubuntu-latest
+    # manylinux_2_28: the library only needs glibc 2.28, like Blender itself
+    container: quay.io/pypa/manylinux_2_28_x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure, build, test
+        run: |
+          export PATH=/opt/python/cp312-cp312/bin:$PATH
+          python -m pip install --quiet cmake numpy
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPython3_EXECUTABLE="$(command -v python)"
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rematching-linux-x64
+          path: build/rematching_remesh-*.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [build, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rematching-*
+          merge-multiple: true
+          path: dist
+
+      - name: Create the release and upload the packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -l dist
+          cat > notes.md <<'EOF'
+          > [!WARNING]
+          > **This repository is AI-assisted code.** Review it and test it on your own data before relying on it.
+
+          Install: *Blender → Preferences → Get Extensions → ▾ → Install from Disk…* and pick the
+          zip for your platform (Blender 4.2 or later). See CHANGELOG.md for the changes.
+          EOF
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --title "ReMatching Remesh $TAG" --notes-file notes.md
+          fi
+          gh release upload "$TAG" dist/*.zip --clobber
