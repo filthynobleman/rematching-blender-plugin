@@ -1,0 +1,18 @@
+# build output
+/build*/
+*.zip
+
+# native library copied next to the add-on for development
+/addon/rematching_remesh/lib/
+
+# Python
+__pycache__/
+*.pyc
+
+# editors / OS
+.vs/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.blend1

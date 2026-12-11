@@ -1,0 +1,17 @@
+schema_version = "1.0.0"
+
+id = "rematching_remesh"
+version = "@RM_VERSION@"
+name = "ReMatching Remesh"
+tagline = "Remesh to a target vertex count with the ReMatching algorithm"
+maintainer = "ReMatching plugin contributors"
+type = "add-on"
+website = "https://github.com/filthynobleman/rematching"
+tags = ["Mesh", "Modeling"]
+
+blender_version_min = "4.2.0"
+
+license = ["SPDX:MIT"]
+copyright = ["2024 Filippo Maggioli (ReMatching reference implementation)"]
+
+platforms = [@RM_PLATFORMS@]
