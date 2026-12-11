@@ -17,7 +17,9 @@ import time
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "..", "addon"))
+# Import core_py and native as plain modules: importing the package would run
+# its __init__.py, which needs Blender's bpy. This test must run without Blender.
+sys.path.insert(0, os.path.join(HERE, "..", "addon", "rematching_remesh"))
 sys.path.insert(0, HERE)
 
 
@@ -27,7 +29,8 @@ def main():
     ap.add_argument("--quick", action="store_true")
     args = ap.parse_args()
 
-    from rematching_remesh import core_py, native
+    import core_py
+    import native
     if args.lib:
         dst = native.library_path()
         os.makedirs(os.path.dirname(dst), exist_ok=True)
