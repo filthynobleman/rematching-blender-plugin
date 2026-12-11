@@ -15,6 +15,18 @@ Correspondence* (F. Maggioli, D. Baieri, E. Rodolà, S. Melzi —
   remeshed surface immediately.
 - Supports Blender **4.2 LTS and later**; tested on 4.2, 4.5 and 5.3.
 
+> [!WARNING]
+> **This repository is AI-assisted code.** The plugin was designed and written with substantial
+> help from an AI coding assistant (Claude, by Anthropic), under human direction. It has been tested,
+> as described under [Development](#development), but parts of it may not have been fully reviewed
+> by a person. Review the code and test it on your own data before relying on it.
+
+## Download
+
+Prebuilt packages for Windows, Linux and macOS are attached to each
+[GitHub release](../../releases) as `rematching_remesh-<version>-<platform>.zip`. They are
+built by `.github/workflows/release.yml`. To build the package yourself instead, see below.
+
 ## Building
 
 Requirements:
@@ -23,8 +35,8 @@ Requirements:
 - No other dependency.
 
 ```sh
-git clone <this repository> plugin-release
-cd plugin-release
+git clone https://github.com/filthynobleman/rematching-blender-plugin.git
+cd rematching-blender-plugin
 cmake -S . -B build
 cmake --build build --config Release
 ```
@@ -38,10 +50,10 @@ Python implementation. This needs Python 3 with NumPy.
 
 ## Installing
 
-In Blender: *Edit → Preferences → Get Extensions → ▾ → Install from Disk…*, then pick the zip.
+In Blender:  
+> *Edit → Preferences → Get Extensions → ▾ → Install from Disk…*
 
-If an earlier development version of the add-on (the one from `blender-plugin`, versions
-1.x) is installed, remove it first. It uses the same extension id.
+then pick the zip.
 
 ## Using it
 
@@ -132,6 +144,7 @@ part of the modifier.
 
 ```
 CMakeLists.txt                       build + packaging for the host platform
+.github/workflows/release.yml        builds every platform and publishes a release on a tag push
 native/include/rematching/rematching.h   plain C API of the native library
 native/src/remesh.cpp                C++ implementation (mirrors core_py.py)
 native/src/c_api.cpp                 C API
@@ -160,7 +173,3 @@ tests/meshes.py                      procedural test meshes
 - **Changing the algorithm:** change `core_py.py` and `native/src/remesh.cpp` together and keep
   `tests/test_parity.py` passing. Both evaluate floating-point expressions in the same order and
   sum sequentially. The native build disables FMA contraction to keep them bit-identical.
-
-## License
-
-MIT, as the reference implementation. See `LICENSE`.
