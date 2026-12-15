@@ -14,7 +14,7 @@
 
 cmake_minimum_required(VERSION 3.20)
 
-project(ReMatchingRemesh VERSION 0.1.0 LANGUAGES CXX)
+project(ReMatchingRemesh VERSION 0.2.0 LANGUAGES CXX)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
@@ -30,6 +30,7 @@ endif()
 
 add_library(rematching_native SHARED
     native/src/remesh.cpp
+    native/src/diskify.cpp
     native/src/c_api.cpp)
 target_include_directories(rematching_native PRIVATE native/include native/src)
 target_compile_definitions(rematching_native PRIVATE RM_BUILD_LIBRARY)
@@ -108,7 +109,7 @@ set(RM_PLATFORMS "\"${RM_PLATFORM}\"")
 configure_file("${RM_ADDON_SRC}/blender_manifest.toml.in"
                "${CMAKE_CURRENT_BINARY_DIR}/blender_manifest.toml" @ONLY)
 
-set(RM_PY_FILES __init__.py core_py.py engine.py modifier.py native.py)
+set(RM_PY_FILES __init__.py core_py.py diskify_py.py engine.py modifier.py native.py)
 set(_rm_py_src "")
 foreach(f IN LISTS RM_PY_FILES)
     list(APPEND _rm_py_src "${RM_ADDON_SRC}/${f}")

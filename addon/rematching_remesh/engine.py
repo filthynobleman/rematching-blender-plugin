@@ -8,6 +8,7 @@ Both produce identical results.
 import os
 
 from . import core_py
+from . import diskify_py
 from . import native
 
 _allow_native = os.environ.get("REMATCHING_FORCE_PYTHON", "") == ""
@@ -34,3 +35,9 @@ def remesh(vertices, faces, num_samples, **kwargs):
     if using_native():
         return native.remesh(vertices, faces, num_samples, **kwargs)
     return core_py.remesh(vertices, faces, num_samples, **kwargs)
+
+
+def diskify(vertices, faces, **kwargs):
+    if using_native():
+        return native.diskify(vertices, faces, **kwargs)
+    return diskify_py.diskify(vertices, faces, **kwargs)

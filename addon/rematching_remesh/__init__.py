@@ -1,28 +1,32 @@
 # SPDX-License-Identifier: MIT
 """
-ReMatching Remesh - Blender add-on.
+ReMatching Remesh and Diskify Cut - Blender add-on.
 
-Adds a "ReMatching Remesh" modifier implementing the remeshing algorithm of
-"ReMatching: Low-Resolution Representations for Scalable Shape Correspondence"
-(F. Maggioli, D. Baieri, E. Rodola, S. Melzi), https://arxiv.org/abs/2305.09274.
+Adds two modifiers:
+* "ReMatching Remesh": F. Maggioli, D. Baieri, E. Rodola, S. Melzi.
+  ReMatching: Low-Resolution Representations for Scalable Shape
+  Correspondence. ECCV 2024. https://github.com/filthynobleman/rematching
+* "Diskify Cut": F. Maggioli, S. Melzi. Diskify: a Combinatorial Approach to
+  the Computation of Cut Networks on Surfaces. Computers & Graphics, 2026.
+  https://github.com/filthynobleman/comb-uv
 """
 
 bl_info = {
-    "name": "ReMatching Remesh",
-    "author": "ReMatching plugin contributors (algorithm: Filippo Maggioli et al.)",
-    "version": (0, 1, 0),
+    "name": "ReMatching Remesh and Diskify Cut",
+    "author": "Filippo Maggioli",
+    "version": (0, 2, 0),
     "blender": (4, 2, 0),
-    "location": "Properties > Modifiers > Add Modifier > Generate > ReMatching Remesh",
-    "description": "Remesh to a target number of vertices with the ReMatching algorithm",
+    "location": "Properties > Modifiers > Add Modifier > Generate",
+    "description": "ReMatching remeshing and Diskify cut networks as modifiers",
     "category": "Mesh",
 }
 
 if "bpy" in locals():
     import importlib
-    for _m in (core_py, native, engine, modifier):        # noqa: F821
+    for _m in (core_py, diskify_py, native, engine, modifier):  # noqa: F821
         importlib.reload(_m)
 else:
-    from . import core_py, native, engine, modifier
+    from . import core_py, diskify_py, native, engine, modifier
 
 import bpy  # noqa: E402
 

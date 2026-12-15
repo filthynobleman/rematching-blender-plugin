@@ -22,6 +22,9 @@ input geometry and the bind data stored on a vertex-only helper mesh:
     rm_l0..2  per output triangle: positions (index in face) of its 3 corners,
               rm_l0 < rm_l1 < rm_l2, in the cyclic order of the face
     rm_a, rm_b, rm_c  per output triangle: output vertex ids of those corners
+              (rm_l0 < 0 marks a whole-face copy: every corner c of the face
+              takes the output vertex id rm_cid[c] instead)
+    rm_cid    per input corner: output vertex id, for whole-face copies
     rm_v0..2, rm_w0..2  per output vertex: input point indices and weights
 
 For each input face the group makes rm_count copies (by joining the input
@@ -38,11 +41,11 @@ import sys
 import bpy
 
 GROUP_NAME = "ReMatching Build"
-GROUP_VERSION = 1
+GROUP_VERSION = 3
 SPACING = 4096          # id -> (id % SPACING, id // SPACING, 0) for welding
-SETTINGS = (("Target Vertices", 'NodeSocketInt'), ("Uniform Resampling", 'NodeSocketBool'),
-            ("Remove Small Parts", 'NodeSocketBool'), ("Isophotic Weight", 'NodeSocketFloat'))
-_STORE_TYPE = {'NodeSocketInt': 'INT', 'NodeSocketBool': 'BOOLEAN', 'NodeSocketFloat': 'FLOAT'}
+# generic inputs for the settings of the modifiers using this group
+SETTINGS = tuple(("Setting %d" % (i + 1), 'NodeSocketFloat') for i in range(6))
+_STORE_TYPE = {'NodeSocketFloat': 'FLOAT'}
 
 
 def _socket(sockets, name, identifier=None):
@@ -192,6 +195,7 @@ def build_group():
     # more than k copies are kept and tagged with rm_dup = k.
     idx = b.node("GeometryNodeInputIndex").outputs[0]
     g0 = b.store(geo_in, "rm_face", idx, 'INT', 'FACE')
+    g0 = b.store(g0, "rm_corner", b.node("GeometryNodeInputIndex").outputs[0], 'INT', 'CORNER')
     rin = b.node("GeometryNodeRepeatInput")
     rout = b.node("GeometryNodeRepeatOutput")
     rin.pair_with_output(rout)
@@ -230,6 +234,10 @@ def build_group():
     in_a = b.bool_and(b.compare_int('GREATER_EQUAL', local, l0), b.compare_int('LESS_THAN', local, l1))
     in_b = b.bool_and(b.compare_int('GREATER_EQUAL', local, l1), b.compare_int('LESS_THAN', local, l2))
     vid = b.switch('INT', in_a, b.switch('INT', in_b, ic, ib), ia)
+    # whole-face copy: the id comes from the original corner
+    whole = b.compare_int('LESS_THAN', l0, 0)
+    cid = b.helper_int(helper, "rm_cid", b.named("rm_corner", 'INT'))
+    vid = b.switch('INT', whole, vid, cid)
     g = b.store(g, "rm_id", vid, 'INT', 'CORNER')
     # every point of the copies belongs to exactly one corner
     g = b.store(g, "rm_id", b.named("rm_id", 'INT'), 'INT', 'POINT')
@@ -274,7 +282,7 @@ def build_group():
     b.link(g, _socket(sp2.inputs, "Geometry"))
     b.link(total, _socket(sp2.inputs, "Position"))
     g = _socket(sp2.outputs, "Geometry")
-    for name in ("rm_face", "rm_dup", "rm_tri", "rm_id"):
+    for name in ("rm_face", "rm_corner", "rm_dup", "rm_tri", "rm_id"):
         g = b.remove_attr(g, name)
 
     # ---- pass-through when the bind data does not match -------------------

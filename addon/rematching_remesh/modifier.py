@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 """
-The "ReMatching Remesh" modifier.
+The "ReMatching Remesh" and "Diskify Cut" modifiers.
 
-Python cannot define native modifier types, so the modifier is a Geometry
+Python cannot define native modifier types, so each modifier is a Geometry
 Nodes modifier whose small per-modifier node group exposes the settings and
 calls the shared "ReMatching Build" group (assets/nodes.blend):
 
@@ -10,12 +10,16 @@ calls the shared "ReMatching Build" group (assets/nodes.blend):
 
 The work is split in two:
 
-* binding (Python + native library): the remeshing algorithm runs once on
-  the geometry entering the modifier and stores the connectivity of the
-  result ("bind data") as attributes of a hidden, vertex-only helper mesh;
-* building (Geometry Nodes, every evaluation): the remeshed surface is made
-  from copies of the live input faces, so materials, UVs and other
-  attributes follow the input immediately.
+* binding (Python + native library): the algorithm runs once on the geometry
+  entering the modifier and stores how the result is made from it ("bind
+  data") as attributes of a hidden, vertex-only helper mesh;
+* building (Geometry Nodes, every evaluation): the result is made from copies
+  of the live input faces, so materials, UVs and other attributes follow the
+  input immediately.
+
+ReMatching Remesh stores the remeshed triangles; Diskify Cut stores, for
+every input corner, which copy of its vertex it belongs to after the cut
+(faces are triangulated, or copied whole with Keep Polygons).
 
 The bind is refreshed automatically when the settings, the base mesh or the
 modifiers above change (and when the input no longer matches the bind data,
@@ -29,23 +33,15 @@ import time
 import bpy
 import numpy as np
 
-from . import engine
+from . import core_py, engine
 
-WRAP_TAG = "rematching_wrapper"     # custom property on the per-modifier groups
+WRAP_TAG = "rematching_wrapper"     # custom property on the per-modifier groups (kind)
 BUILD_TAG = "rematching_build_version"
 BUILD_NAME = "ReMatching Build"
-BUILD_VERSION = 1
+BUILD_VERSION = 3
 KEY = "rematching_key"
 INFO = "rematching_info"
 STALE_GUARD = "rematching_stale_key"
-MOD_NAME = "ReMatching Remesh"
-
-IN_TARGET = "Target Vertices"
-IN_RESAMPLE = "Uniform Resampling"
-IN_CLEAN = "Remove Small Parts"
-IN_ISO = "Isophotic Weight"
-SETTINGS = (IN_TARGET, IN_RESAMPLE, IN_CLEAN, IN_ISO)
-DEFAULTS = {IN_TARGET: 1000, IN_RESAMPLE: False, IN_CLEAN: True, IN_ISO: 0.0}
 
 DEBOUNCE = 0.25
 ASSET = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "nodes.blend")
@@ -53,18 +49,100 @@ ASSET = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "node
 
 class _State:
     busy = False            # True while the add-on edits data itself
-    pending = {}            # (object name, modifier name) -> time of request
+    pending = {}            # (object name, modifier name[, force]) -> time of request
     timer_running = False
+
+
+# -----------------------------------------------------------------------------
+#   Modifier kinds
+# -----------------------------------------------------------------------------
+
+class Setting:
+    def __init__(self, name, socket, default, description, min_value=None, max_value=None,
+                 subtype=None, items=None):
+        self.name, self.socket, self.default = name, socket, default
+        self.description = description
+        self.min_value, self.max_value, self.subtype = min_value, max_value, subtype
+        self.items = items          # menu sockets: item names; the value is the item index
+
+
+ISO_DESCRIPTION = ("Edge weights used for sampling: 0 = geodesic distance, 1 = angle between "
+                   "the normals (isophotic distance), linear interpolation in between")
+
+REMATCHING_CITATION = ("F. Maggioli, D. Baieri, E. Rodol\u00e0, S. Melzi. ReMatching: Low-Resolution "
+                       "Representations for Scalable Shape Correspondence. ECCV 2024")
+DISKIFY_CITATION = ("F. Maggioli, S. Melzi. Diskify: a Combinatorial Approach to the Computation of "
+                    "Cut Networks on Surfaces. Computers & Graphics, 2026")
+DESCRIPTIONS = {
+    "remesh": "Rebuild the surface with a given number of well distributed vertices.\n"
+              + REMATCHING_CITATION,
+    "diskify": "Cut the surface along a network of edges that turns it into topological disks.\n"
+               + DISKIFY_CITATION,
+}
+
+KINDS = {
+    "remesh": dict(
+        label="ReMatching Remesh",
+        settings=(
+            Setting("Target Vertices", 'NodeSocketInt', 1000,
+                    "Number of vertices of the remeshed surface. The result can have slightly "
+                    "more, since vertices are added to preserve the topology", 4, 10_000_000),
+            Setting("Uniform Resampling", 'NodeSocketBool', False,
+                    "Split long edges before remeshing, for a more uniform result"),
+            Setting("Remove Small Parts", 'NodeSocketBool', True,
+                    "Remove connected parts smaller than 1% of the total area "
+                    "(clean-up of the reference implementation)"),
+            Setting("Isophotic Weight", 'NodeSocketFloat', 0.0, ISO_DESCRIPTION, 0.0, 1.0, 'FACTOR'),
+        )),
+    "diskify": dict(
+        label="Diskify Cut",
+        settings=(
+            Setting("Initial Samples", 'NodeSocketInt', 5,
+                    "Number of samples of the initial Voronoi decomposition of the faces",
+                    3, 100_000),
+            Setting("Subsamples", 'NodeSocketInt', 5,
+                    "Number of samples used to split a region that is not a topological disk",
+                    2, 100_000),
+            Setting("Isophotic Weight", 'NodeSocketFloat', 0.0,
+                    "Dual edge weights used for sampling: 0 = geodesic distance between face "
+                    "centers, 1 = angle between the face normals (isophotic distance), linear "
+                    "interpolation in between (distances divided by their mean)",
+                    0.0, 1.0, 'FACTOR'),
+            Setting("Cut Weights", 'NodeSocketMenu', 0,
+                    "How the boundaries between regions are weighted when choosing where to "
+                    "cut: the longest boundaries (or those with the largest weight) are kept "
+                    "and the others are cut",
+                    items=(("Boundary Length",
+                            "Length of the boundary, edges divided by the mean edge length"),
+                           ("Angular",
+                            "Inverse of the curvature (|gaussian| + |mean|) at the edges, as in "
+                            "the reference implementation"))),
+            Setting("Keep Polygons", 'NodeSocketBool', False,
+                    "Build the dual graph over the polygons and keep them in the result. "
+                    "Off: faces are triangulated before the cut"),
+        )),
+}
+
+
+def modifier_kind(mod):
+    """'remesh', 'diskify' or None. Wrappers of version 0.1 store 1 (remesh)."""
+    if mod is None or mod.type != 'NODES' or mod.node_group is None:
+        return None
+    tag = mod.node_group.get(WRAP_TAG)
+    if tag is None:
+        return None
+    if tag == 1 or tag == "remesh":
+        return "remesh"
+    return tag if tag in KINDS else None
+
+
+def is_rematching_modifier(mod):
+    return modifier_kind(mod) is not None
 
 
 # -----------------------------------------------------------------------------
 #   Node groups and helper object
 # -----------------------------------------------------------------------------
-
-def is_rematching_modifier(mod):
-    return (mod is not None and mod.type == 'NODES' and mod.node_group is not None
-            and mod.node_group.get(WRAP_TAG) is not None)
-
 
 def _build_node(wrapper):
     for node in wrapper.nodes:
@@ -114,32 +192,76 @@ def _socket_identifier(ng, name):
     return None
 
 
+def _default(mod, name):
+    for s in KINDS[modifier_kind(mod) or "remesh"]["settings"]:
+        if s.name == name:
+            return s.default
+    return None
+
+
+def _menu_switch(ng, name):
+    """The Menu Switch fed by the group input `name`, and its items as
+    (name, value) pairs: the value stored in the modifier by Blender 4.x is
+    the number in the identifier of the item's socket ("Item_<n>")."""
+    for link in ng.links:
+        if link.from_node.bl_idname == "NodeGroupInput" and link.from_socket.name == name \
+                and link.to_node.bl_idname == "GeometryNodeMenuSwitch":
+            node = link.to_node
+            socks = [s for s in node.inputs if s.identifier.startswith("Item_")]
+            items = []
+            for item, sock in zip(node.enum_items, socks):
+                try:
+                    items.append((item.name, int(sock.identifier[5:])))
+                except ValueError:
+                    items.append((item.name, None))
+            return node, items
+    return None, []
+
+
+def _menu_index(mod, name, raw):
+    _, items = _menu_switch(mod.node_group, name)
+    for i, (item_name, value) in enumerate(items):
+        if raw == item_name or (not isinstance(raw, str) and raw == value):
+            return i
+    return _default(mod, name)
+
+
 def get_input(mod, name):
+    """Value of a setting; menus give the index of the selected item."""
     ident = _socket_identifier(mod.node_group, name)
     if ident is None:
-        return DEFAULTS[name]
+        return _default(mod, name)
+    is_menu = _menu_switch(mod.node_group, name)[0] is not None
     props = getattr(mod, "properties", None)                 # Blender 5.x
     if props is not None and hasattr(props, "inputs"):
         sock = getattr(props.inputs, ident, None)
         if sock is not None:
-            return sock.value
+            return _menu_index(mod, name, sock.value) if is_menu else sock.value
     try:
-        return mod[ident]                                    # Blender 4.x
+        raw = mod[ident]                                     # Blender 4.x
     except KeyError:
-        return DEFAULTS[name]
+        return _default(mod, name)
+    return _menu_index(mod, name, raw) if is_menu else raw
 
 
 def set_input(mod, name, value):
     ident = _socket_identifier(mod.node_group, name)
+    _, items = _menu_switch(mod.node_group, name)
+    if items:                                                # menu: value is the item index
+        value = items[int(value)]
     props = getattr(mod, "properties", None)
     if props is not None and hasattr(props, "inputs"):
         sock = getattr(props.inputs, ident, None)
         if sock is not None:
-            sock.value = value
+            sock.value = value[0] if items else value
             mod.id_data.update_tag()
             return
-    mod[ident] = value
+    mod[ident] = value[1] if items else value
     mod.id_data.update_tag()
+
+
+def settings_values(mod):
+    return tuple(get_input(mod, s.name) for s in KINDS[modifier_kind(mod)]["settings"])
 
 
 def _new_helper(obj_name):
@@ -151,34 +273,31 @@ def _new_helper(obj_name):
     return ob
 
 
-def create_wrapper(obj, target):
+def create_wrapper(obj, kind, values=None):
+    spec = KINDS[kind]
     build = build_group()
-    ng = bpy.data.node_groups.new(MOD_NAME, "GeometryNodeTree")
-    ng[WRAP_TAG] = 1
+    ng = bpy.data.node_groups.new(spec["label"], "GeometryNodeTree")
+    ng[WRAP_TAG] = kind
+    if hasattr(ng, "description"):
+        ng.description = DESCRIPTIONS[kind]
     if hasattr(ng, "is_modifier"):
         ng.is_modifier = True
     iface = ng.interface
     iface.new_socket("Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
-    s = iface.new_socket(IN_TARGET, in_out='INPUT', socket_type='NodeSocketInt')
-    s.default_value = target
-    s.min_value = 4
-    s.max_value = 10_000_000
-    s.description = ("Number of vertices of the remeshed surface. The result can have slightly "
-                     "more, since vertices are added to preserve the topology")
-    s = iface.new_socket(IN_RESAMPLE, in_out='INPUT', socket_type='NodeSocketBool')
-    s.default_value = False
-    s.description = "Split long edges before remeshing, for a more uniform result"
-    s = iface.new_socket(IN_CLEAN, in_out='INPUT', socket_type='NodeSocketBool')
-    s.default_value = True
-    s.description = ("Remove connected parts smaller than 1% of the total area "
-                     "(clean-up of the reference implementation)")
-    s = iface.new_socket(IN_ISO, in_out='INPUT', socket_type='NodeSocketFloat')
-    s.subtype = 'FACTOR'
-    s.default_value = 0.0
-    s.min_value = 0.0
-    s.max_value = 1.0
-    s.description = ("Edge weights used for sampling: 0 = edge length (geodesic), 1 = angle "
-                     "between the vertex normals (isophotic), linear interpolation in between")
+    menus = []
+    for st in spec["settings"]:
+        s = iface.new_socket(st.name, in_out='INPUT', socket_type=st.socket)
+        s.description = st.description
+        if st.items:
+            menus.append((s, st))
+            continue
+        if st.subtype:
+            s.subtype = st.subtype
+        s.default_value = (values or {}).get(st.name, st.default)
+        if st.min_value is not None:
+            s.min_value = st.min_value
+        if st.max_value is not None:
+            s.max_value = st.max_value
     iface.new_socket("Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
 
     gin = ng.nodes.new("NodeGroupInput")
@@ -189,9 +308,25 @@ def create_wrapper(obj, target):
     node.node_tree = build
     node.location = (0, 0)
     ng.links.new(gin.outputs[0], node.inputs[0])
-    for name in SETTINGS:
-        ng.links.new(gin.outputs[name], node.inputs[name])
+    for i, st in enumerate(spec["settings"]):
+        target = node.inputs["Setting %d" % (i + 1)]
+        if not st.items:
+            ng.links.new(gin.outputs[st.name], target)
+            continue
+        # menu -> Menu Switch giving the index of the selected item
+        sw = ng.nodes.new("GeometryNodeMenuSwitch")
+        sw.data_type = 'INT'
+        sw.location = (-150, -200 - 150 * i)
+        sw.enum_items.clear()
+        for item_name, item_description in st.items:
+            sw.enum_items.new(item_name).description = item_description
+        for k, sock in enumerate(s for s in sw.inputs if s.identifier.startswith("Item_")):
+            sock.default_value = k
+        ng.links.new(gin.outputs[st.name], sw.inputs["Menu"])
+        ng.links.new(sw.outputs[0], target)
     ng.links.new(node.outputs[0], gout.inputs[0])
+    for s, st in menus:                    # valid only once the menu is linked
+        s.default_value = st.items[int((values or {}).get(st.name, st.default))][0]
     _set_helper(ng, _new_helper(obj.name))
     return ng
 
@@ -212,7 +347,7 @@ def make_unique(mod, obj):
 
 
 def purge_orphans():
-    """Remove wrappers, helpers and the build group once no modifier uses them."""
+    """Remove wrappers, helpers and build groups once no modifier uses them."""
     for ng in list(bpy.data.node_groups):
         if ng.get(WRAP_TAG) is None or ng.users > 0 or ng.library is not None:
             continue
@@ -287,8 +422,7 @@ def compute_key(obj, mod):
     me.polygons.foreach_get("loop_start", ls)
     geo = hash((co.tobytes(), lv.tobytes(), ls.tobytes()))
     pre = tuple(_rna_signature(m) for m in _preceding(obj, mod))
-    params = (int(get_input(mod, IN_TARGET)), bool(get_input(mod, IN_RESAMPLE)),
-              bool(get_input(mod, IN_CLEAN)), round(float(get_input(mod, IN_ISO)), 6))
+    params = (modifier_kind(mod),) + tuple(round(float(v), 6) for v in settings_values(mod))
     return str(hash((geo, pre, params)))
 
 
@@ -307,7 +441,12 @@ def _read_input(me):
     me.loop_triangles.foreach_get("loops", L)
     ls = np.empty(len(me.polygons), dtype=np.int64)
     me.polygons.foreach_get("loop_start", ls)
+    sizes = np.empty(len(me.polygons), dtype=np.int64)
+    me.polygons.foreach_get("loop_total", sizes)
+    cv = np.empty(len(me.loops), dtype=np.int64)
+    me.loops.foreach_get("vertex_index", cv)
     return dict(V=V.reshape(-1, 3), T=T.reshape(-1, 3), L=L.reshape(-1, 3), loop_start=ls,
+                face_sizes=sizes, corner_vertices=cv,
                 n_points=len(me.vertices), n_faces=len(me.polygons), n_corners=len(me.loops))
 
 
@@ -337,38 +476,135 @@ def _input_geometry(obj, mod):
             m.show_viewport = True
 
 
-def bind_data(inp, res):
-    """Arrays stored on the helper (see tools/make_nodes_blend.py)."""
+def _face_of_corner(inp):
     n_faces, n_corners = inp["n_faces"], inp["n_corners"]
-    loop_start = inp["loop_start"]
     face_of_corner = np.zeros(n_corners, dtype=np.int64)
     if n_faces:
-        face_of_corner[loop_start[1:]] = 1
+        face_of_corner[inp["loop_start"][1:]] = 1
         face_of_corner = np.cumsum(face_of_corner)
-    tris = np.asarray(res.faces, dtype=np.int64).reshape(-1, 3)
-    corners = np.asarray(res.corner_rows, dtype=np.int64).reshape(-1, 3)
+    return face_of_corner
+
+
+def _triangle_rows(inp, face_of_corner, tris, corners):
+    """Rotate triangles so that their first corner comes first in the face;
+    returns (face, local corners, ids) of the valid ones."""
+    loop_start = inp["loop_start"]
     face = face_of_corner[corners[:, 0]]
     local = corners - loop_start[face][:, None]
-    # rotate every triangle so that its first corner comes first in the face
     r = np.argmin(local, axis=1)
     idx = (r[:, None] + np.arange(3)[None, :]) % 3
     local = np.take_along_axis(local, idx, axis=1)
     tris = np.take_along_axis(tris, idx, axis=1)
     ok = (local[:, 0] < local[:, 1]) & (local[:, 1] < local[:, 2]) & \
          (face_of_corner[corners[:, 1]] == face) & (face_of_corner[corners[:, 2]] == face)
-    face, local, tris = face[ok], local[ok], tris[ok]
+    return face[ok], local[ok], tris[ok]
+
+
+def _pack(inp, face, local, ids, recipe_idx, recipe_w, cid=None):
+    """Arrays stored on the helper (see tools/make_nodes_blend.py)."""
+    n_faces = inp["n_faces"]
     order = np.argsort(face, kind="stable")
-    face, local, tris = face[order], local[order], tris[order]
+    face, local, ids = face[order], local[order], ids[order]
     count = np.bincount(face, minlength=n_faces)
     offset = np.r_[0, np.cumsum(count)[:-1]] if n_faces else np.zeros(0, dtype=np.int64)
-    meta = [inp["n_points"], n_faces, n_corners, int(count.max()) if len(count) else 0]
-    return {
+    meta = [inp["n_points"], n_faces, inp["n_corners"], int(count.max()) if len(count) else 0]
+    data = {
         "rm_meta": np.array(meta, dtype=np.int64), "rm_count": count, "rm_offset": offset,
         "rm_l0": local[:, 0], "rm_l1": local[:, 1], "rm_l2": local[:, 2],
-        "rm_a": tris[:, 0], "rm_b": tris[:, 1], "rm_c": tris[:, 2],
-        "rm_v0": res.recipe_idx[:, 0], "rm_v1": res.recipe_idx[:, 1], "rm_v2": res.recipe_idx[:, 2],
-        "rm_w0": res.recipe_w[:, 0], "rm_w1": res.recipe_w[:, 1], "rm_w2": res.recipe_w[:, 2],
-    }, int(ok.sum()), int(len(res.vertices))
+        "rm_a": ids[:, 0], "rm_b": ids[:, 1], "rm_c": ids[:, 2],
+        "rm_v0": recipe_idx[:, 0], "rm_v1": recipe_idx[:, 1], "rm_v2": recipe_idx[:, 2],
+        "rm_w0": recipe_w[:, 0], "rm_w1": recipe_w[:, 1], "rm_w2": recipe_w[:, 2],
+    }
+    if cid is not None:
+        data["rm_cid"] = cid
+    return data
+
+
+def bind_remesh(inp, mod, progress):
+    res = engine.remesh(inp["V"], inp["T"], int(get_input(mod, "Target Vertices")),
+                        corner_rows=inp["L"],
+                        resample=bool(get_input(mod, "Uniform Resampling")),
+                        clean_small_components=bool(get_input(mod, "Remove Small Parts")),
+                        isophotic_weight=float(get_input(mod, "Isophotic Weight")),
+                        progress=progress)
+    foc = _face_of_corner(inp)
+    face, local, ids = _triangle_rows(inp, foc, np.asarray(res.faces, dtype=np.int64).reshape(-1, 3),
+                                      np.asarray(res.corner_rows, dtype=np.int64).reshape(-1, 3))
+    data = _pack(inp, face, local, ids, res.recipe_idx, res.recipe_w)
+    info = f"{len(res.vertices)} vertices, {len(face)} faces (from {inp['n_points']} vertices)"
+    return data, info
+
+
+def bind_diskify(inp, mod, progress):
+    keep_polygons = bool(get_input(mod, "Keep Polygons"))
+    kw = dict(num_samples=max(3, int(get_input(mod, "Initial Samples"))),
+              sub_samples=max(2, int(get_input(mod, "Subsamples"))),
+              isophotic_weight=float(get_input(mod, "Isophotic Weight")),
+              cut_metric=int(get_input(mod, "Cut Weights") or 0),
+              progress=progress)
+    n_faces, n_corners = inp["n_faces"], inp["n_corners"]
+    foc = _face_of_corner(inp)
+    L = inp["L"]
+    if keep_polygons:
+        # the dual graph is built over the polygons, which are copied whole
+        res = engine.diskify(inp["V"], inp["corner_vertices"], face_sizes=inp["face_sizes"], **kw)
+        cid = np.asarray(res.corner_ids, dtype=np.int64)
+        split_face = np.zeros(n_faces, dtype=bool)
+        face = np.arange(n_faces, dtype=np.int64)
+        local = np.column_stack([np.full(n_faces, -1), np.zeros((n_faces, 2), dtype=np.int64)])
+        tri_ids = np.zeros((n_faces, 3), dtype=np.int64)
+        n_whole = n_faces
+    else:
+        # faces are triangulated first: every face becomes its loop triangles
+        res = engine.diskify(inp["V"], inp["T"], **kw)
+        ids = np.asarray(res.corner_ids, dtype=np.int64).reshape(-1, 3)
+        cid = np.zeros(n_corners, dtype=np.int64)
+        cid[L.ravel()] = ids.ravel()
+        split_face = np.ones(n_faces, dtype=bool)
+        face, local, tri_ids = _triangle_rows(inp, foc, ids, L)
+        n_whole = 0
+    src = np.asarray(res.output_source, dtype=np.int64)
+    recipe_idx = np.repeat(src[:, None], 3, axis=1)
+    recipe_w = np.zeros((len(src), 3))
+    recipe_w[:, 0] = 1.0
+    data = _pack(inp, face, local, tri_ids, recipe_idx, recipe_w, cid=cid)
+    parts, disks = _disk_parts(inp, foc, split_face, cid, tri_ids[n_whole:], len(src))
+    if res.was_disk:
+        info = "already a disk, nothing to cut"
+    else:
+        info = f"{res.num_cut_edges} edges cut, {res.num_regions} regions"
+        if parts == disks:
+            info += ", 1 disk" if disks == 1 else f", {disks} disks"
+        else:
+            info += f", {disks} of {parts} parts are disks"
+    return data, info
+
+
+def _disk_parts(inp, foc, split_face, cid, tri_ids, n_out):
+    """(number of connected parts, number of parts that are topological disks)
+    of the cut surface."""
+    loop_start = inp["loop_start"]
+    n_corners = inp["n_corners"]
+    keep = ~split_face[foc]
+    nxt = np.arange(1, n_corners + 1)
+    if len(loop_start):
+        nxt[np.r_[loop_start[1:], n_corners] - 1] = loop_start
+    E = np.concatenate([np.stack([cid[keep], cid[nxt[keep]]], 1)] +
+                       [tri_ids[:, [i, j]] for i, j in ((0, 1), (1, 2), (2, 0))])
+    E = np.unique(np.sort(E, axis=1), axis=0)
+    if len(E) == 0:
+        return 0, 0
+    lab, n_comp = core_py._connected_components(n_out, E[:, 0], E[:, 1])
+    # faces of every part: a corner of each whole face, a vertex of each triangle
+    face_vertex = np.concatenate([cid[loop_start[~split_face]], tri_ids[:, 0]])
+    chi = (np.bincount(lab, minlength=n_comp)
+           - np.bincount(lab[E[:, 0]], minlength=n_comp)
+           + np.bincount(lab[face_vertex], minlength=n_comp))
+    used = np.bincount(lab[face_vertex], minlength=n_comp) > 0
+    return int(used.sum()), int(((chi == 1) & used).sum())
+
+
+_BINDERS = {"remesh": bind_remesh, "diskify": bind_diskify}
 
 
 def _write_helper(me, data):
@@ -388,8 +624,9 @@ def _write_helper(me, data):
 
 
 def rebind(obj, mod, report=None):
-    """Run the remeshing for one modifier and store its bind data."""
-    if not is_rematching_modifier(mod):
+    """Run the algorithm for one modifier and store its bind data."""
+    kind = modifier_kind(mod)
+    if kind is None:
         return False
     ng = mod.node_group
     if _build_node(ng) is None:
@@ -406,21 +643,13 @@ def rebind(obj, mod, report=None):
         inp = _input_geometry(obj, mod)
         wm.progress_begin(0, 100)
         try:
-            res = engine.remesh(inp["V"], inp["T"], int(get_input(mod, IN_TARGET)),
-                                corner_rows=inp["L"],
-                                resample=bool(get_input(mod, IN_RESAMPLE)),
-                                clean_small_components=bool(get_input(mod, IN_CLEAN)),
-                                isophotic_weight=float(get_input(mod, IN_ISO)),
-                                progress=lambda x: wm.progress_update(int(100 * x)))
+            data, info = _BINDERS[kind](inp, mod, lambda x: wm.progress_update(int(100 * x)))
         finally:
             wm.progress_end()
-        data, n_tris, n_verts = bind_data(inp, res)
         _write_helper(helper.data, data)
-        dt = time.perf_counter() - t0
         ng[KEY] = key
         ng[STALE_GUARD] = ""
-        ng[INFO] = (f"{n_verts} vertices, {n_tris} faces (from {inp['n_points']} vertices) "
-                    f"in {dt:.2f} s")
+        ng[INFO] = f"{info} in {time.perf_counter() - t0:.2f} s"
         if report:
             report({'INFO'}, f"{obj.name}: {ng[INFO]}")
         obj.update_tag()
@@ -471,7 +700,7 @@ def _process_pending():
             if force or _needs_rebind(obj, mod):
                 rebind(obj, mod)
         except Exception as ex:                       # never break the UI
-            print(f"ReMatching Remesh: failed on {obj.name}: {ex!r}")
+            print(f"ReMatching: failed on {obj.name}: {ex!r}")
             import traceback
             traceback.print_exc()
     if _has_orphans():
@@ -531,7 +760,7 @@ def _on_depsgraph_update(scene, depsgraph):
                         ng[STALE_GUARD] = ng.get(KEY)
                         schedule(obj, mod, force=True)
         except Exception as ex:
-            print(f"ReMatching Remesh: {ex!r}")
+            print(f"ReMatching: {ex!r}")
     if _has_orphans():
         _ensure_timer()
 
@@ -546,11 +775,34 @@ def _on_load(*_args):
 #   Operators and UI
 # -----------------------------------------------------------------------------
 
+def _add_modifier(op, context, kind, values):
+    objs = [o for o in context.selected_objects if o.type == 'MESH' and o.library is None]
+    if context.object is not None and context.object not in objs and context.object.type == 'MESH':
+        objs.append(context.object)
+    for obj in objs:
+        if obj.mode == 'EDIT':
+            obj.update_from_editmode()
+        ng = create_wrapper(obj, kind, values)
+        mod = obj.modifiers.new(KINDS[kind]["label"], 'NODES')
+        mod.node_group = ng
+        mod.show_in_editmode = False
+        for attr in ("show_group_selector", "show_manage_panel"):
+            if hasattr(mod, attr):
+                setattr(mod, attr, False)
+        for name, value in values.items():
+            set_input(mod, name, value)
+        mod.is_active = True
+        try:
+            rebind(obj, mod, report=op.report)
+        except Exception as ex:
+            op.report({'ERROR'}, f"{obj.name}: {ex}")
+    return {'FINISHED'}
+
+
 class OBJECT_OT_rematching_remesh_add(bpy.types.Operator):
-    """Add a ReMatching Remesh modifier: rebuild the surface with a given number of
-    well distributed vertices (geodesic Voronoi farthest point sampling)"""
     bl_idname = "object.rematching_remesh_add"
     bl_label = "ReMatching Remesh"
+    bl_description = DESCRIPTIONS["remesh"]
     bl_options = {'REGISTER', 'UNDO'}
 
     target_vertices: bpy.props.IntProperty(
@@ -563,31 +815,44 @@ class OBJECT_OT_rematching_remesh_add(bpy.types.Operator):
         return ob is not None and ob.type == 'MESH' and ob.library is None
 
     def execute(self, context):
-        objs = [o for o in context.selected_objects if o.type == 'MESH' and o.library is None]
-        if context.object is not None and context.object not in objs:
-            objs.append(context.object)
-        for obj in objs:
-            if obj.mode == 'EDIT':
-                obj.update_from_editmode()
-            ng = create_wrapper(obj, self.target_vertices)
-            mod = obj.modifiers.new(MOD_NAME, 'NODES')
-            mod.node_group = ng
-            mod.show_in_editmode = False
-            for attr in ("show_group_selector", "show_manage_panel"):
-                if hasattr(mod, attr):
-                    setattr(mod, attr, False)
-            set_input(mod, IN_TARGET, self.target_vertices)
-            mod.is_active = True
-            try:
-                rebind(obj, mod, report=self.report)
-            except Exception as ex:
-                self.report({'ERROR'}, f"{obj.name}: {ex}")
-        return {'FINISHED'}
+        return _add_modifier(self, context, "remesh", {"Target Vertices": self.target_vertices})
+
+
+class OBJECT_OT_diskify_cut_add(bpy.types.Operator):
+    bl_idname = "object.diskify_cut_add"
+    bl_label = "Diskify Cut"
+    bl_description = DESCRIPTIONS["diskify"]
+    bl_options = {'REGISTER', 'UNDO'}
+
+    initial_samples: bpy.props.IntProperty(
+        name="Initial Samples", default=5, min=3, soft_max=1000,
+        description="Number of samples of the initial Voronoi decomposition of the faces")
+    subsamples: bpy.props.IntProperty(
+        name="Subsamples", default=5, min=2, soft_max=100,
+        description="Number of samples used to split a region that is not a topological disk")
+    cut_weights: bpy.props.EnumProperty(
+        name="Cut Weights", default='0',
+        items=[(str(i), n, d) for i, (n, d) in enumerate(KINDS["diskify"]["settings"][3].items)],
+        description=KINDS["diskify"]["settings"][3].description)
+    keep_polygons: bpy.props.BoolProperty(
+        name="Keep Polygons", default=False,
+        description=KINDS["diskify"]["settings"][4].description)
+
+    @classmethod
+    def poll(cls, context):
+        ob = context.object
+        return ob is not None and ob.type == 'MESH' and ob.library is None
+
+    def execute(self, context):
+        return _add_modifier(self, context, "diskify", {"Initial Samples": self.initial_samples,
+                                                        "Subsamples": self.subsamples,
+                                                        "Cut Weights": int(self.cut_weights),
+                                                        "Keep Polygons": self.keep_polygons})
 
 
 class OBJECT_OT_rematching_remesh_refresh(bpy.types.Operator):
-    """Recompute the remeshing (needed only when a modifier above depends on
-    another object that changed)"""
+    """Recompute the modifier (needed only when a modifier above depends on another
+    object that changed)"""
     bl_idname = "object.rematching_remesh_refresh"
     bl_label = "Refresh"
     bl_options = {'REGISTER', 'UNDO'}
@@ -604,7 +869,7 @@ class OBJECT_OT_rematching_remesh_refresh(bpy.types.Operator):
                 else [m for m in obj.modifiers if is_rematching_modifier(m)])
         mods = [m for m in mods if is_rematching_modifier(m)]
         if not mods:
-            self.report({'WARNING'}, "No ReMatching Remesh modifier found")
+            self.report({'WARNING'}, "No ReMatching Remesh or Diskify Cut modifier found")
             return {'CANCELLED'}
         if obj.mode == 'EDIT':
             obj.update_from_editmode()
@@ -616,6 +881,7 @@ class OBJECT_OT_rematching_remesh_refresh(bpy.types.Operator):
 
 
 def _draw_add_menu(self, context):
+    self.layout.operator(OBJECT_OT_diskify_cut_add.bl_idname, text="Diskify Cut", icon='MOD_EDGESPLIT')
     self.layout.operator(OBJECT_OT_rematching_remesh_add.bl_idname,
                          text="ReMatching Remesh", icon='MOD_REMESH')
 
@@ -625,17 +891,20 @@ def _draw_modifier_info(self, context):
     if ob is None or ob.type != 'MESH':
         return
     mod = ob.modifiers.active
-    if not is_rematching_modifier(mod):
+    kind = modifier_kind(mod)
+    if kind is None:
         return
     box = self.layout.box()
     row = box.row(align=True)
-    row.label(text=mod.node_group.get(INFO, "Not computed yet"), icon='MOD_REMESH')
+    icon = 'MOD_REMESH' if kind == "remesh" else 'MOD_EDGESPLIT'
+    row.label(text=mod.node_group.get(INFO, "Not computed yet"), icon=icon)
     op = row.operator(OBJECT_OT_rematching_remesh_refresh.bl_idname, text="", icon='FILE_REFRESH')
     op.modifier = mod.name
     box.label(text="Engine: " + engine.description(), icon='SETTINGS')
 
 
-_classes = (OBJECT_OT_rematching_remesh_add, OBJECT_OT_rematching_remesh_refresh)
+_classes = (OBJECT_OT_rematching_remesh_add, OBJECT_OT_diskify_cut_add,
+            OBJECT_OT_rematching_remesh_refresh)
 
 
 def _add_menu():

@@ -1,7 +1,7 @@
 # tools
 
 `make_nodes_blend.py` generates `addon/rematching_remesh/assets/nodes.blend`,
-the "ReMatching Build" Geometry Nodes group used by the modifier.
+the "ReMatching Build" Geometry Nodes group used by both modifiers.
 
 Always run it with the **oldest supported Blender (4.2 LTS)**: newer releases
 load the file through Blender's own versioning, which keeps the node group

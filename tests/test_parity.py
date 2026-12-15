@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """
-Native vs Python parity: both implementations must return bit-identical
-results. Run after building (the library must be in addon/rematching_remesh/lib
+Native vs Python parity (remeshing and Diskify cut): both implementations
+must return bit-identical results. Run after building (the library must be in addon/rematching_remesh/lib
 or given with --lib):
 
     python tests/test_parity.py [--lib path/to/library] [--quick]
@@ -30,6 +30,7 @@ def main():
     args = ap.parse_args()
 
     import core_py
+    import diskify_py
     import native
     if args.lib:
         dst = native.library_path()
@@ -63,8 +64,36 @@ def main():
                 failures += 1
                 print(f"MISMATCH {name} n={n} resample={rs} iso={iso} clean={clean}: "
                       f"py V={len(a.vertices)} F={len(a.faces)} | native V={len(b.vertices)} F={len(b.faces)}")
-    print(f"{cases - failures}/{cases} cases bit-identical; Python {t_py:.1f} s, native {t_nat:.2f} s")
-    return 1 if failures else 0
+    print(f"remesh:  {cases - failures}/{cases} cases bit-identical; Python {t_py:.1f} s, native {t_nat:.2f} s")
+
+    # ---- Diskify cut ----------------------------------------------------------
+    d_cases = d_fail = 0
+    t_py = t_nat = 0.0
+    settings = ((3, 2), (5, 5)) if args.quick else ((3, 2), (5, 5), (9, 3))
+    isos = (0.0, 1.0) if args.quick else (0.0, 0.5, 1.0)
+    cases_list = [(name, V, F, None) for name, V, F in meshes.all_meshes()]
+    cases_list += [(name, V, *meshes.flatten(F)) for name, V, F in meshes.all_polygon_meshes()]
+    for name, V, F, S in cases_list:
+        for (n, d), iso, metric in itertools.product(settings, isos, (0, 1)):
+            kw = dict(face_sizes=S, num_samples=n, sub_samples=d, isophotic_weight=iso, cut_metric=metric)
+            t0 = time.perf_counter()
+            a = diskify_py.diskify(V, F, **kw)
+            t1 = time.perf_counter()
+            b = native.diskify(V, F, **kw)
+            t2 = time.perf_counter()
+            t_py += t1 - t0
+            t_nat += t2 - t1
+            d_cases += 1
+            same = (np.array_equal(a.corner_ids, b.corner_ids)
+                    and np.array_equal(a.output_source, b.output_source)
+                    and (a.num_regions, a.num_cut_edges, a.was_disk)
+                    == (b.num_regions, b.num_cut_edges, b.was_disk))
+            if not same:
+                d_fail += 1
+                print(f"MISMATCH diskify {name} n={n} d={d} iso={iso} metric={metric}: py regions={a.num_regions} "
+                      f"cuts={a.num_cut_edges} | native regions={b.num_regions} cuts={b.num_cut_edges}")
+    print(f"diskify: {d_cases - d_fail}/{d_cases} cases bit-identical; Python {t_py:.1f} s, native {t_nat:.2f} s")
+    return 1 if (failures or d_fail) else 0
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * ReMatching remeshing - plain C API of the native library.
+ * ReMatching remeshing and Diskify cut - plain C API of the native library.
  *
  * The API uses only C types, so the library does not depend on the Python
  * version and can be loaded with ctypes by any Blender release.
@@ -41,7 +41,7 @@ extern "C" {
 #endif
 
 /* Version of this C API; bumped on any incompatible change. */
-#define RM_API_VERSION 1
+#define RM_API_VERSION 2
 
 typedef struct rm_result rm_result;
 
@@ -76,6 +76,35 @@ RM_API void rm_result_copy(const rm_result *result,
                            int64_t *recipe_idx, double *recipe_w);
 
 RM_API void rm_result_free(rm_result *result);
+
+/* ---- Diskify cut (since API version 2) ------------------------------------------
+ *
+ * Cuts a polygon mesh into topological disks. face_vertices lists the vertex
+ * indices of every face, face_sizes the number of vertices of every face
+ * (NULL: all faces are triangles). cut_metric: 0 boundary length, 1 angular.
+ * The result gives, for every corner of every input face in input order, the
+ * output vertex it belongs to (corner_ids, n_corners int64) and, for every
+ * output vertex, the input vertex it comes from (output_source,
+ * n_out_vertices int64).
+ */
+typedef struct rm_diskify_result rm_diskify_result;
+
+RM_API rm_diskify_result *rm_diskify(const double *vertices, int64_t n_vertices,
+                                     const int64_t *face_vertices, const int64_t *face_sizes,
+                                     int64_t n_faces, int64_t num_samples, int64_t sub_samples,
+                                     double isophotic_weight, int32_t cut_metric, uint32_t seed,
+                                     rm_progress_fn progress, void *user_data,
+                                     char *error, int32_t error_size);
+
+RM_API void rm_diskify_sizes(const rm_diskify_result *result,
+                             int64_t *n_corners, int64_t *n_out_vertices,
+                             int64_t *num_regions, int64_t *num_cut_edges,
+                             int32_t *was_disk);
+
+RM_API void rm_diskify_copy(const rm_diskify_result *result,
+                            int64_t *corner_ids, int64_t *output_source);
+
+RM_API void rm_diskify_free(rm_diskify_result *result);
 
 #ifdef __cplusplus
 }

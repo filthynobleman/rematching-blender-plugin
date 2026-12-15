@@ -86,6 +86,73 @@ def non_manifold():
     return V, F
 
 
+def quad_torus(nu=48, nv=16, R=1.0, r=0.35):
+    V, _ = torus(nu, nv, R, r)
+    F = []
+    for i in range(nu):
+        for j in range(nv):
+            a, b = i * nv + j, ((i + 1) % nu) * nv + j
+            F.append([a, b, ((i + 1) % nu) * nv + (j + 1) % nv, i * nv + (j + 1) % nv])
+    return V, F
+
+
+def quad_grid(n=30):
+    V, _ = grid(n, False)
+    F = []
+    for i in range(n - 1):
+        for j in range(n - 1):
+            if 0.3 < i / n < 0.45 and 0.3 < j / n < 0.5:
+                continue
+            F.append([i * n + j, (i + 1) * n + j, (i + 1) * n + j + 1, i * n + j + 1])
+    return V, F
+
+
+def capped_cylinder(nu=24, nv=10):
+    """Quads on the side, two n-gon caps and a triangle strip: a sphere."""
+    t = np.arange(nu) * 2 * np.pi / nu
+    V = np.array([[np.cos(a), np.sin(a), z] for z in np.linspace(0, 2, nv) for a in t])
+    F = []
+    for j in range(nv - 1):
+        for i in range(nu):
+            a, b = j * nu + i, j * nu + (i + 1) % nu
+            c, d = b + nu, a + nu
+            if j == 0:
+                F += [[a, b, c], [a, c, d]]
+            else:
+                F.append([a, b, c, d])
+    F.append(list(range(nu))[::-1])
+    F.append(list(range((nv - 1) * nu, nv * nu)))
+    return V, F
+
+
+def polygon_non_manifold():
+    """Two quad cubes sharing an edge (four faces on it), a tetrahedron with a
+    fin on one edge (the faces around the pre-cut edge stay connected)."""
+    cube = np.array([[x, y, z] for z in (0, 1) for y in (0, 1) for x in (0, 1)], float)
+    Fc = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]]
+    V2 = cube + [1.0, 1.0, 0.0]                     # shares edge (3, 7) = (0, 4) of the second
+    V = np.vstack([cube, V2])
+    remap = {0: 3, 4: 7}
+    F = [list(f) for f in Fc] + [[remap.get(v, v + 8) for v in f] for f in Fc]
+    base = len(V)
+    tet = np.array([[5, 0, 0], [6, 0, 0], [5.5, 1, 0], [5.5, 0.5, 1], [5.5, -1, 0.5]])
+    V = np.vstack([V, tet])
+    a, b, c, d, e = range(base, base + 5)
+    F += [[a, b, c], [b, a, d], [a, c, d], [c, b, d], [a, b, e]]
+    return V, F
+
+
+def all_polygon_meshes():
+    yield "quad_torus", *quad_torus()
+    yield "quad_grid_with_hole", *quad_grid()
+    yield "capped_cylinder", *capped_cylinder()
+    yield "polygon_non_manifold", *polygon_non_manifold()
+
+
+def flatten(F):
+    return np.array([v for f in F for v in f], dtype=np.int64), np.array([len(f) for f in F], dtype=np.int64)
+
+
 def all_meshes():
     V, F = icosphere(3)
     yield "icosphere", V, F

@@ -14,7 +14,7 @@ import sys
 
 import numpy as np
 
-API_VERSION = 1
+API_VERSION = 2
 
 _LIB_NAMES = {
     "win32": "rematching_native.dll",
@@ -59,6 +59,17 @@ def _load():
         lib.rm_result_copy.argtypes = [P, P, P, P, P, P]
         lib.rm_result_free.restype = None
         lib.rm_result_free.argtypes = [P]
+        lib.rm_diskify.restype = P
+        lib.rm_diskify.argtypes = [P, ctypes.c_int64, P, P, ctypes.c_int64, ctypes.c_int64,
+                                   ctypes.c_int64, ctypes.c_double, ctypes.c_int32, ctypes.c_uint32,
+                                   _PROGRESS, P, ctypes.c_char_p, ctypes.c_int32]
+        lib.rm_diskify_sizes.restype = None
+        lib.rm_diskify_sizes.argtypes = [P] + [ctypes.POINTER(ctypes.c_int64)] * 4 + \
+            [ctypes.POINTER(ctypes.c_int32)]
+        lib.rm_diskify_copy.restype = None
+        lib.rm_diskify_copy.argtypes = [P, P, P]
+        lib.rm_diskify_free.restype = None
+        lib.rm_diskify_free.argtypes = [P]
         _lib = lib
     except Exception as ex:          # any failure means "use the fallback"
         _load_error = str(ex)
@@ -72,6 +83,18 @@ def available():
 def load_error():
     _load()
     return _load_error
+
+
+def _progress_callback(progress):
+    if progress is None:
+        return _PROGRESS()
+
+    def _cb(x, _user):
+        try:
+            progress(x)
+        except Exception:
+            pass
+    return _PROGRESS(_cb)
 
 
 class NativeResult:
@@ -135,3 +158,48 @@ def remesh(vertices, faces, num_samples, *, corner_rows=None, resample=False,
         return out
     finally:
         lib.rm_result_free(handle)
+
+
+class NativeDiskifyResult:
+    __slots__ = ("corner_ids", "output_source", "num_regions", "num_cut_edges", "was_disk")
+
+
+def diskify(vertices, faces, face_sizes=None, num_samples=5, sub_samples=5, isophotic_weight=0.0,
+            cut_metric=0, seed=0, progress=None):
+    """Same interface and results as diskify_py.diskify."""
+    lib = _load()
+    if lib is None:
+        raise RuntimeError(f"native library unavailable: {_load_error}")
+    V = np.ascontiguousarray(vertices, dtype=np.float64).reshape(-1, 3)
+    F = np.ascontiguousarray(faces, dtype=np.int64).ravel()
+    if face_sizes is None:
+        if len(F) % 3:
+            raise ValueError("triangle list length is not a multiple of 3")
+        S, n_faces = None, len(F) // 3
+    else:
+        S = np.ascontiguousarray(face_sizes, dtype=np.int64).ravel()
+        n_faces = len(S)
+        if int(S.sum()) != len(F) or (len(S) and S.min() < 0):
+            raise ValueError("face sizes do not match the face vertex list")
+    cb = _progress_callback(progress)
+    err = ctypes.create_string_buffer(512)
+    handle = lib.rm_diskify(_ptr(V), len(V), _ptr(F), None if S is None else _ptr(S), n_faces,
+                            int(num_samples), int(sub_samples), float(isophotic_weight),
+                            int(cut_metric), int(seed) & 0xFFFFFFFF, cb, None, err, len(err))
+    if not handle:
+        raise RuntimeError("native diskify failed: " + err.value.decode(errors="replace"))
+    try:
+        nf, nv, nr, nc = (ctypes.c_int64() for _ in range(4))
+        disk = ctypes.c_int32()
+        lib.rm_diskify_sizes(handle, ctypes.byref(nf), ctypes.byref(nv), ctypes.byref(nr),
+                             ctypes.byref(nc), ctypes.byref(disk))
+        out = NativeDiskifyResult()
+        out.corner_ids = np.empty(nf.value, dtype=np.int64)
+        out.output_source = np.empty(nv.value, dtype=np.int64)
+        lib.rm_diskify_copy(handle, _ptr(out.corner_ids), _ptr(out.output_source))
+        out.num_regions = nr.value
+        out.num_cut_edges = nc.value
+        out.was_disk = bool(disk.value)
+        return out
+    finally:
+        lib.rm_diskify_free(handle)

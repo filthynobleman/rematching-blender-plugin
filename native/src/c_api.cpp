@@ -11,9 +11,14 @@
 #include <new>
 
 #include "remesh.hpp"
+#include "diskify.hpp"
 
 struct rm_result {
     rm::Result r;
+};
+
+struct rm_diskify_result {
+    rm::DiskifyResult r;
 };
 
 static void write_error(char *error, int32_t size, const char *msg) {
@@ -89,5 +94,63 @@ RM_API void rm_result_copy(const rm_result *res, double *vertices, int64_t *face
 }
 
 RM_API void rm_result_free(rm_result *res) { delete res; }
+
+RM_API rm_diskify_result *rm_diskify(const double *vertices, int64_t n_vertices,
+                                     const int64_t *face_vertices, const int64_t *face_sizes,
+                                     int64_t n_faces, int64_t num_samples, int64_t sub_samples,
+                                     double isophotic_weight, int32_t cut_metric, uint32_t seed,
+                                     rm_progress_fn progress, void *user_data,
+                                     char *error, int32_t error_size) {
+    write_error(error, error_size, "");
+    if ((vertices == nullptr && n_vertices > 0) || (face_vertices == nullptr && n_faces > 0)) {
+        write_error(error, error_size, "null input arrays");
+        return nullptr;
+    }
+    try {
+        rm::DiskifyParams p;
+        p.num_samples = num_samples;
+        p.sub_samples = sub_samples;
+        p.isophotic_weight = isophotic_weight;
+        p.cut_metric = cut_metric;
+        p.seed = seed;
+        p.progress = progress;
+        p.user_data = user_data;
+        rm_diskify_result *res = new rm_diskify_result;
+        try {
+            res->r = rm::diskify(vertices, n_vertices, face_vertices, face_sizes, n_faces, p);
+        } catch (...) {
+            delete res;
+            throw;
+        }
+        return res;
+    } catch (const std::bad_alloc &) {
+        write_error(error, error_size, "out of memory");
+    } catch (const std::exception &e) {
+        write_error(error, error_size, e.what());
+    } catch (...) {
+        write_error(error, error_size, "unknown error");
+    }
+    return nullptr;
+}
+
+RM_API void rm_diskify_sizes(const rm_diskify_result *res, int64_t *n_corners, int64_t *n_out_vertices,
+                             int64_t *num_regions, int64_t *num_cut_edges, int32_t *was_disk) {
+    if (res == nullptr) return;
+    if (n_corners) *n_corners = static_cast<int64_t>(res->r.corner_ids.size());
+    if (n_out_vertices) *n_out_vertices = static_cast<int64_t>(res->r.output_source.size());
+    if (num_regions) *num_regions = res->r.num_regions;
+    if (num_cut_edges) *num_cut_edges = res->r.num_cut_edges;
+    if (was_disk) *was_disk = res->r.was_disk ? 1 : 0;
+}
+
+RM_API void rm_diskify_copy(const rm_diskify_result *res, int64_t *corner_ids, int64_t *output_source) {
+    if (res == nullptr) return;
+    if (corner_ids && !res->r.corner_ids.empty())
+        std::memcpy(corner_ids, res->r.corner_ids.data(), res->r.corner_ids.size() * sizeof(int64_t));
+    if (output_source && !res->r.output_source.empty())
+        std::memcpy(output_source, res->r.output_source.data(), res->r.output_source.size() * sizeof(int64_t));
+}
+
+RM_API void rm_diskify_free(rm_diskify_result *res) { delete res; }
 
 }  // extern "C"
